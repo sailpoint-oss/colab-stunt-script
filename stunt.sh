@@ -1,13 +1,13 @@
 #!/bin/bash
 
 #constants
-VERSION="v3.0.0"
+VERSION="v3.0.1"
 CHARON_MINIMUM_VERSION="1647"
 ROOT_FS_MINIMUM_FREE_KB="2000000" #we want at least 2GB free normally
 ROOT_FS_MINIMUM_FREE_KB_EMERGENCY="100000" # we must have at least 100 MB for things to function
 CONFIG_YAML_FILE_PATH="/home/sailpoint/config.yaml"
 MACHINE_ID="$(cat /etc/machine-id)"
-IPADDR=$(networkctl status | grep Address | sed 's/Address: //' | grep -E -o '[0-9]{1,3}.[0-9]{1,3}.[0-9]{1,3}.[0-9]{1,3}')
+IPADDR=$(networkctl status | grep Address | sed 's/Address: //' | grep -E -o '[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}' | head -n1)
 DOCKER_PS_OUTPUT=$(sudo docker ps -s)
 DOCKER_IMAGES_OUTPUT=$(sudo docker images)
 STUNTOPTS=$1
@@ -32,15 +32,28 @@ check_enough_free_disk() {
     echo "false"
     return 1
   fi
-  root_free_kb=$(df -k | grep " /$" | awk '{print $4}')
-  echo "Root volume nas $root_free_kb kb free". 2>&1
-  if [ "$root_free_kb" -gt "$ROOT_FS_MINIMUM_FREE_KB_EMERGENCY" ]; then
-    echo "true"
+  root_free_kb=$(df -k / | awk 'NR==2 {print $4}')
+  echo "Root volume has ${root_free_kb} kb free."
+  if [ "${root_free_kb:-0}" -gt "$min_free_kb" ]; then
     return 0
   else
-    echo "false"
     return 1
   fi
+}
+
+# Remove docker images that are not tagged :current. Safe when there is nothing to remove.
+# Any image ID that carries a :current tag is kept, including its other (version) tags.
+# Handles both the classic REPOSITORY/TAG/IMAGE ID layout and the newer IMAGE(repo:tag)/ID layout.
+remove_non_current_images() {
+  echo "$DOCKER_IMAGES_OUTPUT" \
+    | awk 'NR > 1 && NF >= 2 {
+        if ($1 ~ /:[^\/]+$/) { ref = $1; id = $2; tag = ref; sub(/.*:/, "", tag) }
+        else                 { ref = $1 ":" $2; id = $3; tag = $2 }
+        refs[NR] = ref; ids[NR] = id; tags[NR] = tag
+        if (tag == "current") keep[id] = 1
+      }
+      END { for (i in refs) if (!(ids[i] in keep) && tags[i] != "<none>") print refs[i] }' \
+    | xargs -r sudo docker rmi
 }
 
 #check if we're being run interactively or not
@@ -56,8 +69,7 @@ else
     echo "This VA has at least $ROOT_FS_MINIMUM_FREE_KB_EMERGENCY kb root disk free"
   else
     echo "This VA is critically low on disk space. Attempting cleanup"
-    current_images=$( echo "$DOCKER_IMAGES_OUTPUT" | grep 'current' | awk '{print "-e " $3}' | tr "\n" " ")
-    echo "$DOCKER_IMAGES_OUTPUT" | grep -v $current_images -e REPOSITORY | awk '{print $1 ":" $2}' | xargs sudo docker rmi
+    remove_non_current_images
     sudo rm -f /home/sailpoint/log/*.{0,1}  # delete rotated logs
     sudo journalctl --no-pager --rotate
     sudo journalctl --no-pager --vacuum-time=1d
@@ -70,13 +82,14 @@ else
       if [[ -O "/home/sailpoint/log" ]]; then
         echo "Ownership of /home/sailpoint/log is good"
       else
-        # Due to secuirty changes, we will require a customer do this manually.
+        # Due to security changes, we will require a customer do this manually.
         echo "I do not own /home/sailpoint/log, please correct ownership with sudo chown manually."
         exit 1
       fi
-      echo "Stoping all containers to truncate logs. Will reboot after to restart containers"
-      sudo docker ps -q | xargs sudo docker stop
-      truncate -s 0 /home/sailpoint/log/fluent.log /home/sailpoint/log/ccg.log
+      echo "Stopping all containers to truncate logs. Will reboot after to restart containers"
+      sudo docker ps -q | xargs -r sudo docker stop
+      # -c: only truncate files that exist (fluent.log is absent on Vector-based VAs)
+      truncate -c -s 0 /home/sailpoint/log/fluent.log /home/sailpoint/log/vector.log /home/sailpoint/log/ccg.log
       sync
       sleep 1
       echo "Log files truncated. New free space is $(df -k | grep " /$" | awk '{print $4}')kb. Rebooting"
@@ -99,7 +112,7 @@ else
   echo "*** Would you like to create a temporary config.yaml so stunt can run?"
   echo "*** This file can be overwritten manually, or removed by resetting the"
   echo "*** VA with 'va-bootstrap reset'."
-  read -p "[y\\n] > " response
+  read -p "[y/n] > " response
   case $response in
     [Yy])
       echo "Generating file..."
@@ -107,12 +120,12 @@ else
       PODNAME="stg01-useast1"
       touch $CONFIG_YAML_FILE_PATH &&
       echo -e "pod: $PODNAME\norg: $ORGNAME\napiUser: \"testapiuser\"\napiKey: \"::!:A2:testapikey\"\nkeyPassphrase: \"::!:A2:testkeypassphrase\"" > $CONFIG_YAML_FILE_PATH
-      if [-f $CONFIG_YAML_FILE_PATH ]; then
+      if [ -f "$CONFIG_YAML_FILE_PATH" ]; then
         echo "File generated successfully."
-        CONFIG_YAML=$(< $CONFIG_YAML_FILE_PATH )
+        CONFIG_YAML=$(< "$CONFIG_YAML_FILE_PATH" )
       else
         echo "ERROR: Unknown error when checking for existence of test config.yaml; exiting."
-        endscript
+        exit 1
       fi
     ;;
     *)
@@ -156,7 +169,7 @@ FLATCAR_STABLE_RELEASE_FILE="https://stable.release.flatcar-linux.net/amd64-usr/
 CERT_DIRECTORY="/home/sailpoint/certificates"
 ADD_REBOOT_MESSAGE=false # Flip if reboot is required; makes a colorful message appear on stdout
 PROXY_FILE_PATH="/home/sailpoint/proxy.yaml"
-AWS_REGIONS=("us-east-1", "us-west-2", "ap-southeast-1", "ap-southeast-2", "ap-northeast-1", "ca-central-1", "eu-central-1", "eu-west-2")
+AWS_REGIONS=("us-east-1" "us-west-2" "ap-southeast-1" "ap-southeast-2" "ap-northeast-1" "ca-central-1" "eu-central-1" "eu-west-2")
 AWS_REGION="us-east-1"
 ISC_DOMAIN="identitynow.com"
 ISC_ACCESS="accessiq.sailpoint.com"
@@ -177,7 +190,7 @@ fi
 # FedRAMP compatibility - CS0305183
 FEDRAMP_STRING="usgov"
 IS_ORG_FEDRAMP=false
-AWS_FEDRAMP_REGIONS=("us-gov-west-1", "us-gov-east-1")
+AWS_FEDRAMP_REGIONS=("us-gov-west-1" "us-gov-east-1")
 # Check the pod string for "usgov"; if found, change bool
 # Create URLs like this: "https://$ORGNAME.$ISC_DOMAIN", "https://sqs.$REGION.amazonaws.com", "https://$ORGNAME.$ISC_ACCESS"
 if [[ $PODNAME == *"$FEDRAMP_STRING"* ]]; then
@@ -336,11 +349,27 @@ endscript() {
   intro "$(date -u) - END TESTS for $ORGNAME on $PODNAME "
   echo >&2 "*** Tests completed on $(date -u) ***"
   echo "$DIVIDER"
+  # The full run prints the banner once at the very end instead, after the scp instructions.
+  if [[ "${1:-}" != "--no-banner" ]]; then
+    print_reboot_banner
+  fi
+}
+
+print_reboot_banner() {
   if [ "$ADD_REBOOT_MESSAGE" == true ]; then
     echo -e "$YELLOW$DIVIDER $REDBOLDUL"
     echo -e "REBOOT IS REQUIRED; PLEASE RUN 'sudo reboot' NOW $RESETCOLOR"
     echo -e "$YELLOW$DIVIDER $RESETCOLOR"
   fi
+}
+
+# Filter for anything written to the stuntlog that may carry credentials:
+#  - user:pass@ in URLs (proxy settings in env, docker.env, proxy.yaml)
+#  - KEY=value / key: value where the key name looks like a secret
+redact_secrets() {
+  sed -E \
+    -e 's#(://)[^/@[:space:]"'"'"']+@#\1<redacted>@#g' \
+    -e 's/^([[:space:]]*(export[[:space:]]+)?[A-Za-z0-9_.-]*([Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd])?|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn])[A-Za-z0-9_.-]*[[:space:]]*[=:][[:space:]]*).+/\1<redacted>/'
 }
 
 get_keyPassphrase_length() {
@@ -421,26 +450,26 @@ perform_test() {
 
   if [ "$pass_comparison_operator" = "==" ] && [ "$output" = "$pass_expected_condition" ]; then
     print_test_status "PASS" "$test_name"
-    ((passes++))
+    passes=$((passes + 1))
     add_test_result "$test_category" "$test_name" "pass" "$output"
   elif [ "$fail_comparison_operator" = "==" ] && [ "$output" = "$fail_expected_condition" ]; then
     detail="got: ${output}    expected: ${pass_comparison_operator} ${pass_expected_condition}"
     print_test_status "FAIL" "$test_name" "$detail"
-    ((failures++))
+    failures=$((failures + 1))
     add_test_result "$test_category" "$test_name" "fail" "$output"
   elif [ "$pass_comparison_operator" != "==" ] && [ "$output" "$pass_comparison_operator" "$pass_expected_condition" ]; then
     print_test_status "PASS" "$test_name"
-    ((passes++))
+    passes=$((passes + 1))
     add_test_result "$test_category" "$test_name" "pass" "$output"
   elif [ "$fail_comparison_operator" != "==" ] && [ "$output" "$fail_comparison_operator" "$fail_expected_condition" ]; then
     detail="got: ${output}    expected pass when: ${pass_comparison_operator} ${pass_expected_condition}"
     print_test_status "FAIL" "$test_name" "$detail"
-    ((failures++))
+    failures=$((failures + 1))
     add_test_result "$test_category" "$test_name" "fail" "$output"
   else
     detail="got: ${output}    (did not match pass or fail criteria)"
     print_test_status "WARN" "$test_name" "$detail"
-    ((warnings++))
+    warnings=$((warnings + 1))
     add_test_result "$test_category" "$test_name" "warn" "$output"
   fi
 }
@@ -544,7 +573,7 @@ handle_error() {
   echo "The stuntlog file at $LOGFILE contains an error due to the exception. Continuing... "
   print_test_status "WARN" "${test_name:-unknown test}" "error during: ${BASH_COMMAND}"
   add_test_result "script" "Error handler" "warn" "$1"
-  ((warnings++))
+  warnings=$((warnings + 1))
   outro
 }
 
@@ -588,33 +617,33 @@ cert_tester() {
     echo "Directory $CERT_DIRECTORY does not exist."
     intro "ERROR: $CERT_DIRECTORY was not found; skipping test."
     add_test_result "configuration" "Does $CERT_DIRECTORY exist?" "warn" "$CERT_DIRECTORY not found"
-    ((warnings++))
+    warnings=$((warnings + 1))
     return
   fi
 
   # Loop through each certificate file in the directory
+  expired_certs=()
   for cert_file in "$CERT_DIRECTORY"/*; do
-    expired_certs=()
     if [ -f "$cert_file" ]; then
       # Check if the file is in PEM format using the 'openssl' command
       if openssl x509 -in "$cert_file" -noout -text &>/dev/null; then
         # Certificate is valid (in PEM format)
         add_test_result "certificates" "Cert test: $cert_file" "pass" "Certificates"
-        ((passes++))
-        if ! openssl x509 -checkend 0 -noout -in "$cert_file"; then
+        passes=$((passes + 1))
+        if ! openssl x509 -checkend 0 -noout -in "$cert_file" >/dev/null; then
           expired_certs+=("$cert_file")
         fi
       else
         # Certificate is not in PEM format
         add_test_result "certificates" "Cert test: $cert_file" "fail" "Certificates"
         failed_certs+=("$(basename "$cert_file")")
-        ((failures++))
+        failures=$((failures + 1))
       fi
     else
       echo "Skipped: $cert_file (Unknown file type)"
       add_test_result "certificates" "Cert test: $cert_file" "warn" "Certificates"
       failed_certs+=("$(basename "$cert_file")")
-      ((warnings++))
+      warnings=$((warnings + 1))
     fi
   done
 
@@ -650,32 +679,33 @@ cert_tester() {
   fi
 }
 
-# Gives integer expression expected
+# Test helpers called through perform_test must print ONLY the value being compared on stdout.
+# Messages for the user go to stderr (and the logfile).
 canalenv_exists() {
   if [[ -e /home/sailpoint/canal.env ]]; then
     echo 0
   else
     if [[ "$do_fixup" == true ]]; then
-      echo "Creating canal.env"
+      echo "Creating canal.env" | tee -a "$LOGFILE" >&2
       touch /home/sailpoint/canal.env
     else
-      echo -e "${YELLOW}ACTION:$RESETCOLOR File does not exist, but the option for automatic fixup "
-      echo -e "is not enabled. Rerun STUNT with -f to create the canal.env file"
+      echo -e "${YELLOW}ACTION:$RESETCOLOR File does not exist, but the option for automatic fixup " >&2
+      echo -e "is not enabled. Rerun STUNT with -f to create the canal.env file" >&2
     fi
     echo 1
   fi
 }
 
 canal_log_contains_FNF_string() {
-  if [[ $(cat /home/sailpoint/log/canal-hc.log | grep "No such file or directory" | wc -l) -lt 1 ]]; then
+  if ! grep -q "No such file or directory" /home/sailpoint/log/canal-hc.log 2>/dev/null; then
     echo 0
   else
     if [[ "$do_fixup" == true ]]; then
-      echo "Creating canal-hc.log" | tee -a "$LOGFILE"
-      touch /home/sailpoint/log/canal-hc.log | tee -a "$LOGFILE"
+      echo "Creating canal-hc.log" | tee -a "$LOGFILE" >&2
+      touch /home/sailpoint/log/canal-hc.log
     else
-      echo -e "${YELLOW}ACTION: $RESETCOLOR 'No such file or directory' error found in canal-hc.log," | tee -a "$LOGFILE"
-      echo -e "but the option for automatic fixup is not enabled. Rerun STUNT with -f to create the canal-hc.log file" | tee -a "$LOGFILE"
+      echo -e "${YELLOW}ACTION: $RESETCOLOR 'No such file or directory' error found in canal-hc.log," | tee -a "$LOGFILE" >&2
+      echo -e "but the option for automatic fixup is not enabled. Rerun STUNT with -f to create the canal-hc.log file" | tee -a "$LOGFILE" >&2
     fi
     echo 1
   fi
@@ -705,15 +735,15 @@ detect_old_os_version() {
   #look in $RUNNING_FLATCAR_VERSION for major version 2345 or lower
   major_version=$( echo "$RUNNING_FLATCAR_VERSION" | awk -F'.' '{ print $1 }' )
   if [[ $major_version -le 2345 ]]; then
-    echo "Major version is $major_version, and requires update." | tee -a "$LOGFILE"
+    echo "Major version is $major_version, and requires update." | tee -a "$LOGFILE" >&2
     if [[ "$do_fixup" == true ]]; then
-      echo -e "${INFO}INFO$RESETCOLOR: Since -f flag was used, we'll attempt to update automatically." | tee -a "$LOGFILE"
-      echo | tee -a "$LOGFILE"
-      update_old_os
+      echo -e "${INFO}INFO$RESETCOLOR: Since -f flag was used, we'll attempt to update automatically." | tee -a "$LOGFILE" >&2
+      echo | tee -a "$LOGFILE" >&2
+      update_old_os >&2
       echo 0
     else
-      echo -e "${YELLOW}ACTION:$RESETCOLOR Old OS detected, but fixup flag is not enabled." | tee -a "$LOGFILE"
-      echo -e "Rerun STUNT with -f to attempt the automatic update process." | tee -a "$LOGFILE"
+      echo -e "${YELLOW}ACTION:$RESETCOLOR Old OS detected, but fixup flag is not enabled." | tee -a "$LOGFILE" >&2
+      echo -e "Rerun STUNT with -f to attempt the automatic update process." | tee -a "$LOGFILE" >&2
       echo 1
     fi
   else # major version greater than 2345
@@ -722,9 +752,9 @@ detect_old_os_version() {
 }
 
 get_flatcar_current_version() { #"https://www.flatcar.org/releases"
-  if flatcar_html=$(curl -s -L --connect-timeout $seconds_between_tests $FLATCAR_STABLE_RELEASE_FILE 2>/dev/null); then
-    FLATCAR_CURRENT_VER=$(curl -fsSL $FLATCAR_STABLE_RELEASE_FILE | grep FLATCAR_VERSION= | cut -d = -f 2)
-    echo $FLATCAR_CURRENT_VER
+  local version_txt
+  if version_txt=$(curl -fsSL --connect-timeout "$seconds_between_tests" "$FLATCAR_STABLE_RELEASE_FILE" 2>/dev/null); then
+    echo "$version_txt" | grep FLATCAR_VERSION= | cut -d = -f 2
   else
     echo "Error: unable to fetch HTML content from $FLATCAR_STABLE_RELEASE_FILE" >> "$LOGFILE"
   fi
@@ -836,8 +866,7 @@ print_running_container_versions() {
 
 clean_non_current_images() {
   echo "Cleaning images, errors can be ignored"
-  current_images=$(echo "$DOCKER_IMAGES_OUTPUT" | grep 'current' | awk '{print "-e " $3}' | tr "\n" " ")
-  echo "$DOCKER_IMAGES_OUTPUT" | grep -v $current_images -e REPOSITORY | awk '{print $1 ":" $2}' | xargs sudo docker rmi
+  remove_non_current_images || true
   echo "Cleaning is complete"
 }
 
@@ -866,19 +895,22 @@ fix_missing_images() {
   fi
 }
 
-test_openssh_version () {
-  required_major_version=10
-  required_minor_version=0 # require v10.0 or above
-  openssh_version_output=$(ssh -V 2>&1)
-  openssh_version=$(echo "$openssh_version_output" | grep -oP '(?<=OpenSSH_)[0-9]+\.[0-9]+')
-  openssh_major_version=$(echo $openssh_version | cut -d '.' -f 1)
-  openssh_minor_version=$(echo $openssh_version | cut -d '.' -f 2)
+get_openssh_version () {
+  ssh -V 2>&1 | grep -oP '(?<=OpenSSH_)[0-9]+\.[0-9]+' | head -n1
+}
 
-  if (( $openssh_major_version >= $required_major_version )); then
-    # Current version is updated
-    if (( $openssh_minor_version >= $required_minor_version )); then
-      echo 0
-    fi
+test_openssh_version () {
+  local required_major_version=10
+  local required_minor_version=0 # require v10.0 or above
+  local openssh_version major minor
+  openssh_version=$(get_openssh_version)
+  major="${openssh_version%%.*}"
+  minor="${openssh_version#*.}"
+
+  if [[ ! "$major" =~ ^[0-9]+$ || ! "$minor" =~ ^[0-9]+$ ]]; then
+    echo 1
+  elif (( major > required_major_version || (major == required_major_version && minor >= required_minor_version) )); then
+    echo 0
   else
     echo 1
   fi
@@ -1038,15 +1070,19 @@ get_iqservice_cert () {
     read -p "Enter the IP address or hostname of the IQService server: " iqservice_network_address
     read -p "Enter the TLS port for the IQService (usually 5050 or 5051): " iqservice_secure_port
     local cert_filepath="/home/sailpoint/certificates/${iqservice_network_address}.cer"
-    timeout 7 openssl s_client -connect "$iqservice_network_address":"$iqservice_secure_port" >&2 | grep -Pzo '(?s)-----BEGIN CERTIFICATE-----.*-----END CERTIFICATE-----' > "$cert_filepath";
+    # stdin from /dev/null so s_client exits after the handshake; only the first (server) cert is kept
+    timeout 7 openssl s_client -connect "$iqservice_network_address":"$iqservice_secure_port" \
+      -servername "$iqservice_network_address" </dev/null 2>/dev/null \
+      | sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/{p;/-----END CERTIFICATE-----/q;}' > "$cert_filepath"
     sync
 
-    if test -f $cert_filepath ; then                                                                          # if new cert exists,
-      if [ $(stat -c%s $cert_filepath) -gt 0 ]; then                                                          # and it isn't empty
+    if test -f "$cert_filepath" ; then                                                                        # if new cert exists,
+      if [ -s "$cert_filepath" ]; then                                                                        # and it isn't empty
         echo -e "${GREEN}SUCCESS ${RESETCOLOR}- Certificate was added at $cert_filepath" | tee -a "$LOGFILE"  # then success
         sudo systemctl restart ccg
         echo
       else
+        rm -f "$cert_filepath"                                                                                # don't leave an empty cert for ccg to load
         echo -e "${YELLOW}WARN ${RESETCOLOR}- New certificate file is blank; check your server string and port information, then try again." | tee -a "$LOGFILE"
         echo -e "- This is usually due to a timeout with no immediate response from the server. Errors may or may not be shown."
       fi
@@ -1179,8 +1215,7 @@ update_old_OS_with_new_charon() {
     echo -e "${YELLOW}WARNING:$RESETCOLOR Unable to gather version information from flatcar website; trying with default OS version value of 4459.2.0."
     sudo /opt/sailpoint/share/bin/flatcar-update -Q --to-version 4459.2.0
   fi
-  sudo rm /etc/systemd/system/update-engine.service.d/override.conf
-  echo 0;
+  sudo rm -f /etc/systemd/system/update-engine.service.d/override.conf
 }
 
 reset_machine_id() {
@@ -1208,7 +1243,7 @@ update_old_os() {
     intro "Older version of charon: $current_charon. Retrieving Flatcar Linux certificate, and starting OS update. This will require a reboot of the VA when successful."
     echo "This will reboot the VA when complete."
     curl -sS https://stable.release.flatcar-linux.net/ >/dev/null
-    sudo rm /etc/ssl/certs/DST_Root_CA_X3.pem
+    sudo rm -f /etc/ssl/certs/DST_Root_CA_X3.pem
     sudo update-ca-certificates
     curl -sS https://stable.release.flatcar-linux.net/ >/dev/null
 
@@ -1304,10 +1339,11 @@ outro
 key_passphrase_length=$(get_keyPassphrase_length)
 
 intro "Retrieving config.yaml contents"
+# Redact the value whatever its quoting (single, double, or none).
 if [[ $key_passphrase_length -lt 1 ]]; then
-  cat /home/sailpoint/config.yaml | sed -E "s/keyPassphrase: .*/keyPassphrase: <REMAINS UNENCRYPTED>/g" | sed "s/apiKey: .*/apiKey: <redacted>/g" >> "$LOGFILE"
+  sed -E -e "s/(keyPassphrase:).*/\1 <REMAINS UNENCRYPTED>/" -e "s/(apiKey:).*/\1 <redacted>/" "$CONFIG_YAML_FILE_PATH" | redact_secrets >> "$LOGFILE"
 else
-  cat /home/sailpoint/config.yaml | sed -E "s/keyPassphrase: '[^:]*:[^:]*[^']*'.*/keyPassphrase: <redacted>/g" | sed "s/apiKey: .*/apiKey: <redacted>/g" >> "$LOGFILE"
+  sed -E -e "s/(keyPassphrase:).*/\1 <redacted>/" -e "s/(apiKey:).*/\1 <redacted>/" "$CONFIG_YAML_FILE_PATH" | redact_secrets >> "$LOGFILE"
 fi
 outro
 
@@ -1321,10 +1357,6 @@ perform_test "Does kernel version name report flatcar?" "uname -a | grep flatcar
 echo "uname output: $(uname -a)" >> "$LOGFILE"
 outro
 
-intro "Retrieving history of commands run on this session"
-history >> "$LOGFILE"
-outro
-
 intro "Retrieving list of sudo commands run from journalctl"
 sudo journalctl --no-pager _COMM=sudo  | grep -v -e "pam_unix(sudo:session)" >> "$LOGFILE"
 outro
@@ -1334,8 +1366,10 @@ ip_result=$(is_ip_private $IPADDR)
 if [[ $ip_result == 1 ]]; then
   echo -e "${YELLOW}WARNING:$RESETCOLOR This IP address appears to be public. It may have difficulty communicating with an internal DNS"
   echo -e "and may also be exposed to the public Internet - ${YELLOW}SailPoint recommends against exposing VAs to the edge of your network.$RESETCOLOR"
-  add_test_result "networking" "Error handler" "warn" "$1"
-  ((warnings++))
+  total_tests=$((total_tests + 1))
+  print_test_status "WARN" "Is IP address ($IPADDR) private?" "address appears to be public"
+  add_test_result "networking" "Is IP address ($IPADDR) private?" "warn" "public IP: $IPADDR"
+  warnings=$((warnings + 1))
 else
   perform_test "Is IP address ($IPADDR) private?" "is_ip_private $IPADDR" -eq 0 -eq 1 "networking"
 fi
@@ -1360,7 +1394,7 @@ uptime >> "$LOGFILE"
 outro
 
 intro "Retrieving environment variables"
-env >> "$LOGFILE"
+env | redact_secrets >> "$LOGFILE"
 outro
 
 intro "Retrieving OpenJDK version from ccg"
@@ -1382,7 +1416,7 @@ if test -f /home/sailpoint/ip.list; then
   cat /home/sailpoint/ip.list >> "$LOGFILE"
 elif [[ "$do_fixup" == true ]]; then
   echo -e "${INFO}INFO:$RESETCOLOR Resetting IP information in /home/sailpoint/ip.list file, then restarting services..."
-  $(ip addr show label 'e[a-z][a-z][0-9]*' | grep -Po 'inet[6]* \K[\w.:]+' > /home/sailpoint/ip.list && sudo systemctl restart va_agent && sudo systemctl restart charon)
+  ip addr show label 'e[a-z][a-z][0-9]*' | grep -Po 'inet[6]* \K[\w.:]+' > /home/sailpoint/ip.list && sudo systemctl restart va_agent && sudo systemctl restart charon
 else
   echo -e "${YELLOW}WARNING:$RESETCOLOR ip.list file is missing. See KB article: https://sailpoint.service-now.com/kb?id=kb_article_view&sysparm_article=KB0019278"
 fi
@@ -1397,20 +1431,20 @@ outro
 if test -f /etc/profile.env; then
   intro "Retrieving profile.env"
   expect "the file to exist. If proxy is a concern, have customer confirm settings."
-  cat /etc/profile.env >> "$LOGFILE" 2>&1
+  redact_secrets < /etc/profile.env >> "$LOGFILE" 2>&1
   outro
 fi
 
 if test -f /etc/systemd/system.conf.d/10-default-env.conf; then
   intro "Retrieving 10-default-env.conf"
   expect "the file to exist. If proxy is a concern, have customer confirm settings."
-  cat /etc/systemd/system.conf.d/10-default-env.conf >> "$LOGFILE" 2>&1
+  redact_secrets < /etc/systemd/system.conf.d/10-default-env.conf >> "$LOGFILE" 2>&1
   outro
 fi
 
 intro "Retrieving docker.env"
 expect "proxy references in docker.env. Remove references to proxy if proxying is a concern."
-cat /home/sailpoint/docker.env >> "$LOGFILE"
+redact_secrets < /home/sailpoint/docker.env >> "$LOGFILE" 2>&1
 outro
 
 static_network_file_dhcp_yes=false #set default false as very few use dhcp=yes in static.network
@@ -1438,7 +1472,7 @@ outro
 # tests for proxy.yaml
 if test -f $PROXY_FILE_PATH ; then
   intro "Retrieving the proxy config"
-  cat $PROXY_FILE_PATH >> "$LOGFILE"
+  redact_secrets < "$PROXY_FILE_PATH" >> "$LOGFILE"
 
   # CS0363011
   if [[ $(grep "no_proxy" $PROXY_FILE_PATH | wc -l) -ge 1 ]]; then
@@ -1457,10 +1491,9 @@ echo "Stable OS version on Flatcar site: $scraped_flatcar_version" >> "$LOGFILE"
 outro
 
 intro "Checking if there's a Flatcar OS update waiting to be installed"
-update_engine_status=$(get_update_engine_status 2>&1)
-if [ $? -ne 0 ]; then             # the command get_update_engine_status_call timed out, so restart the service and try again
+if ! update_engine_status=$(get_update_engine_status 2>&1); then  # timed out, so restart the service and try again
   sudo systemctl restart update-engine
-  status_text=$(get_update_engine_status 2>&1)
+  update_engine_status=$(get_update_engine_status 2>&1) || true
 fi
 if [[ $(echo $update_engine_status | grep "UPDATE_STATUS_UPDATED_NEED_REBOOT" ) ]]; then
   echo -e "${INFO}INFO$RESETCOLOR: An OS update is waiting; please reboot." | tee -a $LOGFILE
@@ -1750,7 +1783,7 @@ sudo netstat -st >> "$LOGFILE" 2>&1
 outro
 
 intro "Performing OpenSSH version test"
-perform_test "Output from 'ssh -V' is $openssh_version; expect it to be 10.0 or higher" "test_openssh_version" -eq 0 -ne 0 "networking"
+perform_test "Output from 'ssh -V' is $(get_openssh_version); expect it to be 10.0 or higher" "test_openssh_version" -eq 0 -ne 0 "networking"
 outro
 
 intro "Retrieving information on how system is using DNS for each link"
@@ -1842,7 +1875,7 @@ if [[ "$IS_CANAL_ENABLED" == true ]]; then
 fi
 
 intro "Retrieving ccg container configuration from /proc/meminfo"
-sudo docker exec ccg ls /proc/meminfo | xargs cat >> "$LOGFILE"
+sudo docker exec ccg cat /proc/meminfo >> "$LOGFILE" 2>&1
 outro
 
 intro "Retrieving list of running systemd services"
@@ -1956,7 +1989,7 @@ outro
 
 intro "Retrieving list of large files"
 expect "most files to be less than 1MB. Log files can be significantly larger, but shouldn't exceed 1GB each."
-find ~/log/ -xdev -type f -size +100M | xargs ls -lh | sort -k5,5 -h -r >> "$LOGFILE"
+find /home/sailpoint/log/ -xdev -type f -size +100M -exec ls -lh {} + | sort -k5,5 -h -r >> "$LOGFILE"
 outro
 
 perform_test "Are more than 100 inodes available on the main partition?" "(df -i | awk -v partition=\"$MAIN_PARTITION\" '\$1 == partition {print \$4}' | tail -n1)" -gt 100 -lt 100 "system"
@@ -2004,9 +2037,11 @@ if [[ "$IS_CANAL_ENABLED" == true ]]; then
   outro
 
   intro "Checking charon.log for successful canal setup"
-  perform_test "Check charon.log for canal setup success message" 'grep -e "SUCCESS" -e "canal" /home/sailpoint/log/charon.log | tail -n1' "==" "Job SERVICE_SETUP fluent/ccg/relay/canal has FINISHED - result: SUCCESS" "==" "" "configuration"
+  # The service list in this message varies (fluent vs vector, optional services), so match on canal + SUCCESS
+  # rather than an exact string.
+  perform_test "Check charon.log for canal setup success message" 'grep -a "SERVICE_SETUP" /home/sailpoint/log/charon.log | grep -a "canal" | tail -n1 | grep -q "has FINISHED - result: SUCCESS" && echo true || echo false' "==" "true" "==" "false" "configuration"
 
-  grep -e "SUCCESS" -e "canal" /home/sailpoint/log/charon.log | tail -n1 >> "$LOGFILE"
+  grep -a "SERVICE_SETUP" /home/sailpoint/log/charon.log | grep -a "canal" | tail -n1 >> "$LOGFILE"
   outro
 
   intro "Retrieving last 50 lines of canal service journal logs"
@@ -2046,13 +2081,14 @@ dmesg | grep -i "error" | tail -n25 >> "$LOGFILE"
 outro
 
 intro "Retrieving last week of logrotate.service journal logs"
-sudo journalctl --no-pager -u logrotate.service -S "1 week ago" | tee -a "$LOGFILE" | grep -q "error: unable to open /home/sailpoint/log/ccg.log.1 (read-only)" | wc -l
-if [ $? -gt 0 ] && [ -e /home/sailpoint/log/ccg.log.1 ]; then
+logrotate_journal=$(sudo journalctl --no-pager -u logrotate.service -S "1 week ago" 2>&1) || true
+echo "$logrotate_journal" >> "$LOGFILE"
+if grep -qF "error: unable to open /home/sailpoint/log/ccg.log.1 (read-only)" <<< "$logrotate_journal" && [ -e /home/sailpoint/log/ccg.log.1 ]; then
   if [[ "$do_fixup" == true ]]; then
     echo "Found corrupted logrotate cache. Attempting fixup." >> "$LOGFILE"
     echo "-----" >> /home/sailpoint/log/ccg.log.1 && sudo systemctl start logrotate.service
   else
-    echo -e "${YELLOW}ACTION: $RESETCOLOR 'No such file or directory' error found in logrotate.service journal logs," | tee -a "$LOGFILE"
+    echo -e "${YELLOW}ACTION: $RESETCOLOR 'unable to open ccg.log.1 (read-only)' error found in logrotate.service journal logs," | tee -a "$LOGFILE"
     echo -e "but the option for automatic fixup is not enabled. Rerun STUNT with -f to attempt automatic correction." | tee -a "$LOGFILE"
   fi
 fi
@@ -2125,7 +2161,7 @@ else
 fi
 outro
 
-endscript
+endscript --no-banner
 
 # Build a plain-text summary for the logfile (no ANSI colors)
 all_test_results=$(output_all_tests_by_category)
@@ -2175,46 +2211,56 @@ print_testing_summary
 } >> "$LOGFILE"
 
 # CS0360919 - inject plain summary into the placeholder near the top of the log
-echo "$summary" > /tmp/summary_temp.txt
-awk '
+summary_tmp=$(mktemp /tmp/stunt_summary.XXXXXX)
+log_tmp=$(mktemp /tmp/stunt_log.XXXXXX)
+echo "$summary" > "$summary_tmp"
+awk -v sfile="$summary_tmp" '
   /<SUMMARY_BLOCK>/ {
-    while ((getline line < "/tmp/summary_temp.txt") > 0) print line
-    close("/tmp/summary_temp.txt")
+    while ((getline line < sfile) > 0) print line
+    close(sfile)
     next
   }
   { print }
-' "$LOGFILE" > temp && mv temp "$LOGFILE" && sync && rm -f /tmp/summary_temp.txt
+' "$LOGFILE" > "$log_tmp" && cat "$log_tmp" > "$LOGFILE" && sync
+rm -f "$summary_tmp" "$log_tmp"
 
+zip_ok=false
+JOURNAL_FILE="/home/sailpoint/log/journal-$(date +%Y-%m-%d_%H-%M-%S).log" # no ':' so scp/Windows handle it
 if [ "$capture_journal" != true ] && [ "$gather_logs" == true ]; then
   # archive stuntlog, all logs in /home/sailpoint/log/ and config files in /home/sailpoint/ccg/
-  intro "Gathering log files and ccg directory and zipping. 3"
+  intro "Gathering log files and ccg directory and zipping."
   echo
   echo "*** NOTE: This file might be large depending on the lifespan and uptime of your VA. ***"
   echo
-  zip -r $ZIPFILE $LOGFILE $LISTOFLOGS $CCGDIR
+  zip -r "$ZIPFILE" "$LOGFILE" $LISTOFLOGS "$CCGDIR" && zip_ok=true
 fi
 if [ "$gather_logs" != true ] && [ "$capture_journal" == true ]; then
   # archive stuntlog and journal log
   echo "*** Gathering last 24hrs of systemd journal and archiving ***"
-  sudo journalctl --no-pager -S "1 day ago" > /home/sailpoint/log/journal-$(date +%Y-%m-%d_%H:%M:%S).log && sync
-  zip -r $ZIPFILE $LOGFILE /home/sailpoint/log/journal-* &&
-  echo "*** Removing temporary systemd journal log *1*"
-  rm /home/sailpoint/log/journal-*.log
+  sudo journalctl --no-pager -S "1 day ago" > "$JOURNAL_FILE" && sync
+  zip -r "$ZIPFILE" "$LOGFILE" "$JOURNAL_FILE" && zip_ok=true
+  echo "*** Removing temporary systemd journal log ***"
+  rm -f "$JOURNAL_FILE"
 fi
 if [ "$gather_logs" == true ] && [ "$capture_journal" == true ]; then
   # archive stuntlog, journald log, all logs in /home/sailpoint/log/ and config files in /home/sailpoint/ccg/
   echo "*** Gathering last 24hrs of systemd journal, all log files, ccg directory, and archiving ***"
-  sudo journalctl --no-pager -S "1 day ago" > /home/sailpoint/log/journal-$(date +%Y-%m-%d_%H:%M:%S).log && sync
-  zip -r $ZIPFILE $LOGFILE $LISTOFLOGS $CCGDIR &&
-  echo "*** Removing temporary systemd journal log *2*"
-  rm /home/sailpoint/log/journal-*.log
+  sudo journalctl --no-pager -S "1 day ago" > "$JOURNAL_FILE" && sync
+  zip -r "$ZIPFILE" "$LOGFILE" $LISTOFLOGS "$CCGDIR" && zip_ok=true
+  echo "*** Removing temporary systemd journal log ***"
+  rm -f "$JOURNAL_FILE"
 fi
 outro
 
-if [ "$gather_logs" == true ] ; then #|| ([ "$gather_logs" == true && "$capture_journal" == true ])
+if [ "$gather_logs" == true ] && [ "$zip_ok" != true ]; then
+  echo -e "${RED}ERROR:$RESETCOLOR Creating $ZIPFILE failed (low disk space or zip missing?). Keeping the plain stuntlog instead."
+  gather_logs=false
+fi
+
+if [ "$gather_logs" == true ] ; then
   echo "Zipped to $ZIPFILE" | tee -a "$LOGFILE"
   # Remove the stuntlog file now that it's in the zip
-  rm $LOGFILE
+  rm -f "$LOGFILE"
   echo
   echo -e $REDBOLDUL"*** Retrieve this zipped file, without renaming, and upload to your case:"
   echo -e $GREEN"${ZIPFILE} "
@@ -2240,8 +2286,4 @@ else
   echo -e $CYAN"scp sailpoint@$IPADDR:$LOGFILE ./ $RESETCOLOR"
 fi
 
-if [ "$ADD_REBOOT_MESSAGE" == true ]; then
-  echo -e "$YELLOW$DIVIDER $REDBOLDUL"
-  echo -e "REBOOT IS REQUIRED; PLEASE RUN 'sudo reboot' NOW $RESETCOLOR"
-  echo -e "$YELLOW$DIVIDER $RESETCOLOR"
-fi
+print_reboot_banner
