@@ -67,7 +67,13 @@ else
     else
       # still not enough, truncate logs
       echo "Still not enough free space, truncating log files"
-      sudo chown -R sailpoint /home/sailpoint/log #make sure we own the files
+      if [[ -O "/home/sailpoint/log" ]]; then
+        echo "Ownership of /home/sailpoint/log is good"
+      else
+        # Due to secuirty changes, we will require a customer do this manually.
+        echo "I do not own /home/sailpoint/log, please correct ownership with sudo chown manually."
+        exit 1
+      fi
       echo "Stoping all containers to truncate logs. Will reboot after to restart containers"
       sudo docker ps -q | xargs sudo docker stop
       truncate -s 0 /home/sailpoint/log/fluent.log /home/sailpoint/log/ccg.log
@@ -99,18 +105,18 @@ else
       echo "Generating file..."
       ORGNAME="mytestorg"
       PODNAME="stg01-useast1"
-      touch $CONFIG_YAML_FILE_PATH && 
+      touch $CONFIG_YAML_FILE_PATH &&
       echo -e "pod: $PODNAME\norg: $ORGNAME\napiUser: \"testapiuser\"\napiKey: \"::!:A2:testapikey\"\nkeyPassphrase: \"::!:A2:testkeypassphrase\"" > $CONFIG_YAML_FILE_PATH
       if [-f $CONFIG_YAML_FILE_PATH ]; then
         echo "File generated successfully."
         CONFIG_YAML=$(< $CONFIG_YAML_FILE_PATH )
-      else 
-        echo "ERROR: Unknown error when checking for existence of test config.yaml; exiting." 
+      else
+        echo "ERROR: Unknown error when checking for existence of test config.yaml; exiting."
         endscript
       fi
     ;;
     *)
-      echo 
+      echo
     ;;
   esac
 fi
@@ -141,7 +147,7 @@ fi
 
 DATE=$(date -u +"%b_%d_%y-%H_%M")
 DIVIDER="================================================================================"
-ZIPFILE=/home/sailpoint/logs.$ORGNAME-$PODNAME-$(hostname)-$IPADDR-$DATE.zip # POD-ORG-CLUSTER_ID-VA_ID.zip. 
+ZIPFILE=/home/sailpoint/logs.$ORGNAME-$PODNAME-$(hostname)-$IPADDR-$DATE.zip # POD-ORG-CLUSTER_ID-VA_ID.zip.
 LISTOFLOGS="/home/sailpoint/log/*.log"
 CCGDIR="/home/sailpoint/ccg/"
 RUNNING_FLATCAR_VERSION="$(grep -oP 'VERSION=\K[^<]*' /etc/os-release | tr -d '"')"
@@ -172,7 +178,7 @@ fi
 FEDRAMP_STRING="usgov"
 IS_ORG_FEDRAMP=false
 AWS_FEDRAMP_REGIONS=("us-gov-west-1", "us-gov-east-1")
-# Check the pod string for "usgov"; if found, change bool 
+# Check the pod string for "usgov"; if found, change bool
 # Create URLs like this: "https://$ORGNAME.$ISC_DOMAIN", "https://sqs.$REGION.amazonaws.com", "https://$ORGNAME.$ISC_ACCESS"
 if [[ $PODNAME == *"$FEDRAMP_STRING"* ]]; then
   IS_ORG_FEDRAMP=true
@@ -553,7 +559,7 @@ is_ip_private() {
   )
 
   IFS='.' read -r -a ip_parts <<< "$IPADDR"
-  local ip_number=$(( (${ip_parts[0]} * 256**3) + (${ip_parts[1]} * 256**2) + (${ip_parts[2]} * 256) + ${ip_parts[3]} )) 
+  local ip_number=$(( (${ip_parts[0]} * 256**3) + (${ip_parts[1]} * 256**2) + (${ip_parts[2]} * 256) + ${ip_parts[3]} ))
 
   for range in "${private_ranges[@]}"; do
     IFS='/' read -r -a range_parts <<< "$range"
@@ -633,7 +639,7 @@ cert_tester() {
           echo "Deleted $cert" | tee -a "$LOGFILE"
         done
       else
-        echo "No certificates deleted." | tee -a "$LOGFILE"  
+        echo "No certificates deleted." | tee -a "$LOGFILE"
       fi
     else
       echo
@@ -879,10 +885,10 @@ test_openssh_version () {
 }
 
 check_container_running () {
-  if [[ $( echo "$DOCKER_PS_OUTPUT" | grep $1 | wc -l) -gt 0 ]]; then 
-    echo true; 
-  else 
-    echo false; 
+  if [[ $( echo "$DOCKER_PS_OUTPUT" | grep $1 | wc -l) -gt 0 ]]; then
+    echo true;
+  else
+    echo false;
   fi
 }
 
@@ -898,7 +904,7 @@ check_no_proxy_validate_format() {
     echo 1
     return
   fi
-  
+
   # Success:
   echo 0
 }
@@ -911,7 +917,7 @@ get_lscpu_num_cpus () {
 }
 
 get_free_total_mem_in_gb () {
-  free -h | grep "Mem:" | awk -F' ' '{print $2}' | sed 's/Gi//' | xargs printf "%.0f" 
+  free -h | grep "Mem:" | awk -F' ' '{print $2}' | sed 's/Gi//' | xargs printf "%.0f"
 }
 
 get_network_adapter_name () {
@@ -1027,7 +1033,7 @@ get_iqservice_cert () {
   local iqservice_network_address
   local iqservice_secure_port
   local repeat=true
-  
+
   while $repeat; do
     read -p "Enter the IP address or hostname of the IQService server: " iqservice_network_address
     read -p "Enter the TLS port for the IQService (usually 5050 or 5051): " iqservice_secure_port
@@ -1169,7 +1175,7 @@ update_old_OS_with_new_charon() {
   fi
   if [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     sudo /opt/sailpoint/share/bin/flatcar-update -Q --to-version $version
-  else 
+  else
     echo -e "${YELLOW}WARNING:$RESETCOLOR Unable to gather version information from flatcar website; trying with default OS version value of 4459.2.0."
     sudo /opt/sailpoint/share/bin/flatcar-update -Q --to-version 4459.2.0
   fi
@@ -1378,7 +1384,7 @@ elif [[ "$do_fixup" == true ]]; then
   echo -e "${INFO}INFO:$RESETCOLOR Resetting IP information in /home/sailpoint/ip.list file, then restarting services..."
   $(ip addr show label 'e[a-z][a-z][0-9]*' | grep -Po 'inet[6]* \K[\w.:]+' > /home/sailpoint/ip.list && sudo systemctl restart va_agent && sudo systemctl restart charon)
 else
-  echo -e "${YELLOW}WARNING:$RESETCOLOR ip.list file is missing. See KB article: https://sailpoint.service-now.com/kb?id=kb_article_view&sysparm_article=KB0019278" 
+  echo -e "${YELLOW}WARNING:$RESETCOLOR ip.list file is missing. See KB article: https://sailpoint.service-now.com/kb?id=kb_article_view&sysparm_article=KB0019278"
 fi
 outro
 
@@ -1586,7 +1592,7 @@ outro
 
 # intro "Getting RAM stats from ccg container"
 # expect "RAM to be at least 8GB for sandbox, and typically 16GB for prod applications"
-# sudo docker stats ccg --no-stream | awk 'NR==2' | awk '{ print strftime("[%Y-%m-%d %H:%M:%S]"), $0 }' >> "$LOGFILE" ; 
+# sudo docker stats ccg --no-stream | awk 'NR==2' | awk '{ print strftime("[%Y-%m-%d %H:%M:%S]"), $0 }' >> "$LOGFILE" ;
 # outro
 
 intro "Retrieving contents of /etc/hosts from host"
@@ -1667,8 +1673,8 @@ expect "updated date for most certs to be very recent if update-ca-certificates 
 ls -alh /etc/ssl/certs >> "$LOGFILE" 2>&1
 outro
 
-# Tenant URL: "https://$ORGNAME.$ISC_DOMAIN", 
-# SQS example: "https://sqs.$AWS_REGION.amazonaws.com", 
+# Tenant URL: "https://$ORGNAME.$ISC_DOMAIN",
+# SQS example: "https://sqs.$AWS_REGION.amazonaws.com",
 # API: "https://$ORGNAME.$ISC_ACCESS"
 
 # TODO: use ping to check if sites are resolving first, and if successful, then execute curl. The --connect-timeout option isn't working as anticipated.
@@ -1694,7 +1700,7 @@ if [[ $ORGNAME != "mytestorg" ]]; then # Skip test when temporary config.yaml in
   intro "External connectivity: Connection test for main URL (expected failure on vanity) https://$ORGNAME.$ISC_DOMAIN"
   log_curl "IdentityNow org URL" "https://$ORGNAME.$ISC_DOMAIN"
   outro
-  perform_test "Curl test to IdentityNow org; expect a result of 302" "curl -sS -o /dev/null -w '%{http_code}' --connect-timeout $seconds_between_tests \"https://$ORGNAME.$ISC_DOMAIN\" 2>/dev/null | grep -E '302' | wc -l" -gt 0 -eq 0 "networking" 
+  perform_test "Curl test to IdentityNow org; expect a result of 302" "curl -sS -o /dev/null -w '%{http_code}' --connect-timeout $seconds_between_tests \"https://$ORGNAME.$ISC_DOMAIN\" 2>/dev/null | grep -E '302' | wc -l" -gt 0 -eq 0 "networking"
   outro
 
   if [[ $IS_ORG_FEDRAMP == true ]]; then
@@ -1735,7 +1741,7 @@ intro "Display network (tcp) statistics"
 expect "the number of failed connection attempts to be less than 100. If more, consider a packet capture."
 perform_test "Are TCP failed connection attempts under 100?" "get_tcp_failed_connection_attempts" -lt 100 -ge 100 "networking"
 echo "failed connection attempts:   high numbers indicate issues establishing connections, could be network, resource limits or firewall rules" >> "$LOGFILE"
-echo "connection resets received:   high numbers indicate problems with remote servers or network paths" >> "$LOGFILE" 
+echo "connection resets received:   high numbers indicate problems with remote servers or network paths" >> "$LOGFILE"
 echo "segments retransmitted:       indicates possible packet loss" >> "$LOGFILE"
 echo "bad segments received:        a sign of network issues" >> "$LOGFILE"
 echo "resets sent:                  high numbers indicate problems with the system rejecting connections" >> "$LOGFILE"
@@ -1745,7 +1751,7 @@ outro
 
 intro "Performing OpenSSH version test"
 perform_test "Output from 'ssh -V' is $openssh_version; expect it to be 10.0 or higher" "test_openssh_version" -eq 0 -ne 0 "networking"
-outro 
+outro
 
 intro "Retrieving information on how system is using DNS for each link"
 systemd-resolve --status >> "$LOGFILE"
@@ -1776,7 +1782,7 @@ fi
 
 intro "Checking Charon version"
 expect "Charon version should be higher than $CHARON_MINIMUM_VERSION"
-current_charon=$(get_current_image_tag charon) 
+current_charon=$(get_current_image_tag charon)
 perform_test "Is charon version higher than $CHARON_MINIMUM_VERSION?" "if [[ -z '$current_charon' ]]; then echo unknown; elif [[ '$current_charon' -gt $CHARON_MINIMUM_VERSION ]]; then echo true; else echo false; fi" "==" "true" "==" "false" "system"
 echo "Current charon version is $current_charon" >> "$LOGFILE" 2>&1
 
@@ -1953,8 +1959,8 @@ expect "most files to be less than 1MB. Log files can be significantly larger, b
 find ~/log/ -xdev -type f -size +100M | xargs ls -lh | sort -k5,5 -h -r >> "$LOGFILE"
 outro
 
-perform_test "Are more than 100 inodes available on the main partition?" "(df -i | awk -v partition=\"$MAIN_PARTITION\" '\$1 == partition {print \$4}' | tail -n1)" -gt 100 -lt 100 "system" 
-outro 
+perform_test "Are more than 100 inodes available on the main partition?" "(df -i | awk -v partition=\"$MAIN_PARTITION\" '\$1 == partition {print \$4}' | tail -n1)" -gt 100 -lt 100 "system"
+outro
 
 intro "Retrieving number and list of pending jobs."
 num_pending_jobs=$(ls /opt/sailpoint/workflow/jobs/ | wc -l)
@@ -1998,7 +2004,7 @@ if [[ "$IS_CANAL_ENABLED" == true ]]; then
   outro
 
   intro "Checking charon.log for successful canal setup"
-  perform_test "Check charon.log for canal setup success message" 'grep -e "SUCCESS" -e "canal" /home/sailpoint/log/charon.log | tail -n1' "==" "Job SERVICE_SETUP fluent/ccg/relay/canal has FINISHED - result: SUCCESS" "==" "" "configuration" 
+  perform_test "Check charon.log for canal setup success message" 'grep -e "SUCCESS" -e "canal" /home/sailpoint/log/charon.log | tail -n1' "==" "Job SERVICE_SETUP fluent/ccg/relay/canal has FINISHED - result: SUCCESS" "==" "" "configuration"
 
   grep -e "SUCCESS" -e "canal" /home/sailpoint/log/charon.log | tail -n1 >> "$LOGFILE"
   outro
@@ -2045,7 +2051,7 @@ if [ $? -gt 0 ] && [ -e /home/sailpoint/log/ccg.log.1 ]; then
   if [[ "$do_fixup" == true ]]; then
     echo "Found corrupted logrotate cache. Attempting fixup." >> "$LOGFILE"
     echo "-----" >> /home/sailpoint/log/ccg.log.1 && sudo systemctl start logrotate.service
-  else 
+  else
     echo -e "${YELLOW}ACTION: $RESETCOLOR 'No such file or directory' error found in logrotate.service journal logs," | tee -a "$LOGFILE"
     echo -e "but the option for automatic fixup is not enabled. Rerun STUNT with -f to attempt automatic correction." | tee -a "$LOGFILE"
   fi
@@ -2215,19 +2221,19 @@ if [ "$gather_logs" == true ] ; then #|| ([ "$gather_logs" == true && "$capture_
   echo
   echo -e $YELLOW"EXIT the VA, and use 'scp' from a shell/terminal to retrieve the zip file from this server."
   echo "Use the line created for you below at your local machine's shell/terminal:"
-  echo 
+  echo
   echo -e $CYAN"scp sailpoint@$IPADDR:$ZIPFILE ./ $RESETCOLOR"
 else
   echo
   echo "*** RETRIEVE THE FILE WITHOUT RENAMING:"
   echo "*** ${LOGFILE} "
   echo "*** AND UPLOAD TO YOUR CASE."
-  echo 
+  echo
   echo -e $REDBOLDUL$DIVIDER
   echo -e $GREEN"File created: $LOGFILE"
   echo "Retrieve it and attach it to your case"
   echo -e $REDBOLDUL$DIVIDER
-  echo 
+  echo
   echo -e $YELLOW"EXIT the VA and use 'scp' from a shell/terminal to retrieve the log file from this server."
   echo -e "Use the line created for you below at your local machine's shell/terminal:"
   echo
