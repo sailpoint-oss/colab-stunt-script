@@ -1874,7 +1874,11 @@ if [[ "$IS_CANAL_ENABLED" == true ]]; then
   outro
 fi
 
-intro "Retrieving ccg container configuration from /proc/meminfo"
+intro "Retrieving ccg container cpu configuration"
+sudo docker exec ccg cat /proc/cpuinfo >> "$LOGFILE" 2>&1
+outro
+
+intro "Retrieving ccg container memory configuration"
 sudo docker exec ccg cat /proc/meminfo >> "$LOGFILE" 2>&1
 outro
 
