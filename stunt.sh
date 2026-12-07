@@ -1875,11 +1875,11 @@ if [[ "$IS_CANAL_ENABLED" == true ]]; then
 fi
 
 intro "Retrieving ccg container cpu configuration"
-sudo docker exec ccg cat /proc/cpuinfo >> "$LOGFILE" 2>&1
+echo "" | sudo -S docker exec ccg cat /proc/cpuinfo >> "$LOGFILE" 2>&1
 outro
 
 intro "Retrieving ccg container memory configuration"
-sudo docker exec ccg cat /proc/meminfo >> "$LOGFILE" 2>&1
+echo "" | sudo -S docker exec ccg cat /proc/meminfo >> "$LOGFILE" 2>&1
 outro
 
 intro "Retrieving list of running systemd services"
